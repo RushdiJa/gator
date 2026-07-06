@@ -1,6 +1,10 @@
 import process from "process";
 import { CommandsRegistry, registerCommand, handlerLogin, 
-    runCommand, handlerRegister, handlerReset, handlerUsersList, handlerAgg} from "./config";
+    runCommand, handlerRegister, handlerReset, handlerUsersList, handlerAgg,
+    handlerAddFeed,handlerGetFeeds, handlerFollow,
+    handlerFollowing, middlewareLoggedIn, 
+    handlerUnfollow, handlerBrowse}
+ from "./config";
 
 async function main(): Promise<void> {
     const commandRegistry: CommandsRegistry = {};
@@ -9,6 +13,12 @@ async function main(): Promise<void> {
     registerCommand(commandRegistry, "reset", handlerReset);
     registerCommand(commandRegistry, "users", handlerUsersList);
     registerCommand(commandRegistry, "agg", handlerAgg);
+    registerCommand(commandRegistry, "addfeed", middlewareLoggedIn(handlerAddFeed));
+    registerCommand(commandRegistry, "feeds", handlerGetFeeds);
+    registerCommand(commandRegistry, "follow", handlerFollow);
+    registerCommand(commandRegistry, "following", handlerFollowing);
+    registerCommand(commandRegistry, "browse", handlerBrowse);
+    registerCommand(commandRegistry, "unfollow", middlewareLoggedIn(handlerUnfollow));
 
     const [, , ...cliArgs] = process.argv;
     try{

@@ -1,9 +1,13 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import proccess from "process";
+import process from "process";
+import {User} from "./db/schema";
 import { getUser, createUser, deleteAllUsers, getUsers} from "./db/queries/users";
+import { createFeed, printFeed, getFeeds, followFeed, getFeed, scrapeFeeds } from "./db/queries/feeds";
 import { XMLParser } from "fast-xml-parser";
+import {getFeedsFollow, deleteFeedFollow} from "./db/queries/feeds_follow";
+import { getPostsForUser } from "./db/queries/posts";
 
 type Config = {
     dbUrl: string;
@@ -12,6 +16,27 @@ type Config = {
 type CommandHandler = (cmdName: string, ...args: string[]) => Promise<void>;
 export type CommandsRegistry = Record<string, CommandHandler>;
 
+type UserCommandHandler = (
+  cmdName: string,
+  user: User,
+  ...args: string[]
+) => Promise<void>;
+
+
+type middlewareLoggedIn = (handler: UserCommandHandler) => CommandHandler;
+
+export function middlewareLoggedIn(handler: UserCommandHandler): CommandHandler {
+    return async (cmdName: string, ...args: string[]) => {
+        const currentUserName = readConfig().currentUserName;
+        const user = await getUser(currentUserName);
+        if (!user) {
+            throw new Error("User not found");
+        }
+        return await handler(cmdName, user, ...args);
+    };
+    
+}
+
 export async function fetchFeed(feedURL: string): Promise<{
     channel: {
         title: string;
@@ -19,7 +44,7 @@ export async function fetchFeed(feedURL: string): Promise<{
         description: string;
     };
     items: Array<{ title: string; link: string; description: string; pubDate: string }>;
-}> {
+}>{
     const response = await fetch(feedURL, {
         headers: {
             "User-Agent": "gator"
@@ -97,12 +122,77 @@ export async function fetchFeed(feedURL: string): Promise<{
         items: validItems
     };
 }
+
+export async function handlerGetFeeds() {
+    const feeds = await getFeeds();
+    console.log(`feeds list: \n${feeds.map((f) => `- ${f.name} (${f.url}) created by ${f.userName}`).join("\n")}`);
+}
+export async function handlerAddFeed (cmdName: string,user: User, ...args: string[]) : Promise<void> {
+    if(args.length !== 2){
+        throw new Error("add-feed handler expects two arguments: name and url");
+    }
+
+    const [name, url] = args;
+    const currentUser = user.name; 
+    const result = await createFeed(name, url, currentUser);
+    console.log(`Feed has been added successfully for user ${currentUser}.`);
+    printFeed(result, await getUser(currentUser));
+
+    await followFeed(url, currentUser);
+}
+
+export async function handlerUnfollow (cmdName: string,user : User, ...args: string[]) : Promise<void> {
+    if(args.length !== 1){
+        throw new Error("unfollow handler expects a single url argument");
+    }
+
+    const [url] = args;
+    const feed = await getFeed(url);
+    const result = await deleteFeedFollow(user.id, feed.id);
+    console.log(`user ${user.name} unfollowed feed: ${result.feedId}`);
+}
+
+export async function handlerFollowing(cmdName: string, ...args: string[]) : Promise<void> {
+    const currentUserName = readConfig().currentUserName;
+    const followedFeeds = await getFeedsFollow(readConfig().currentUserName);
+    console.log(`Followed feeds for ${currentUserName}: \n${followedFeeds.map((f) => `- ${f.name} (${f.url})`).join("\n")}`);
+}
+export async function handlerFollow (cmdName: string, ...args: string[]) : Promise<void> {
+    if(args.length !== 1){
+        throw new Error("follow handler expects a single url argument");
+    }
+
+    const [url] = args;
+    const currentUser = readConfig().currentUserName;
+    const { feed, user } = await followFeed(url, currentUser);
+
+    console.log(`Followed feed: ${feed.name}`);
+    console.log(`Current user: ${user.name}`);
+}
+
+export async function handlerBrowse(cmdName: string, ...args: string[]): Promise<void> {
+    const currentUserName = readConfig().currentUserName;
+    const limit = args.length > 0 ? Number(args[0]) : 2;
+
+    if (!Number.isInteger(limit) || limit <= 0) {
+        throw new Error("browse expects an optional positive integer limit");
+    }
+
+    const posts = await getPostsForUser(currentUserName, limit);
+
+    console.log(`Latest posts for ${currentUserName}:`);
+    for (const post of posts) {
+        console.log(`- ${post.title} (${post.feedName})`);
+    }
+}
+
 export async function handlerReset (cmdName: string, ...args: string[]) : Promise<void> {
     await deleteAllUsers();
     await createUser("guest");
     setUser("guest");
     
     console.log(`Reset has been done successfully. Current user has been cleared.`);
+
 }
 export async function handlerUsersList (cmdName: string, ...args: string[]) : Promise<void> {
     const users = await getUsers();   
@@ -131,10 +221,58 @@ export async function handlerRegister (cmdName: string, ...args: string[]) : Pro
     console.log(`user has been registered and set to: ${newUser}`);
 }
 
+export function parseDuration(durationStr: string): number {
+    const regex = /^(\d+)(ms|s|m|h)$/;
+    const match = durationStr.match(regex);
+
+    if (!match) {
+        throw new Error("Invalid duration. Use formats like 1s, 1m, 1h, or 500ms");
+    }
+
+    const value = Number(match[1]);
+    const unit = match[2];
+
+    switch (unit) {
+        case "ms":
+            return value;
+        case "s":
+            return value * 1000;
+        case "m":
+            return value * 60 * 1000;
+        case "h":
+            return value * 60 * 60 * 1000;
+        default:
+            throw new Error("Unsupported duration unit");
+    }
+}
+
 export async function handlerAgg (cmdName: string, ...args: string[]) : Promise<void> {
-    const feedUrl = "https://www.wagslane.dev/index.xml";
-    const feed = await fetchFeed(feedUrl);
-    console.log(JSON.stringify(feed, null, 2));
+    if (args.length !== 1) {
+        throw new Error("agg handler expects a single duration argument like 1m");
+    }
+
+    const [durationStr] = args;
+    const timeBetweenRequests = parseDuration(durationStr);
+
+    console.log(`Collecting feeds every ${durationStr}`);
+
+    const handleError = (error: unknown) => {
+        console.error(error);
+    };
+
+    scrapeFeeds().catch(handleError);
+
+    const interval = setInterval(() => {
+        scrapeFeeds().catch(handleError);
+    }, timeBetweenRequests);
+
+    await new Promise<void>((resolve) => {
+        process.on("SIGINT", () => {
+            console.log("Shutting down feed aggregator...");
+            clearInterval(interval);
+            resolve();
+        });
+    });
 }
 
 export function registerCommand(registry: CommandsRegistry, 
